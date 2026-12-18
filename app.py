@@ -469,13 +469,14 @@ def fdata(fm, sub=True):
 
 def ask_ai(ai, keys, ks, pr, temp=0.0):
     sm = "100%-accurate Digital Literacy, IT, Networking, Cybersecurity & Python exam expert. Verify every answer."
+    last_err = ""
     for _ in range(12):
         if not st["running"]: return None
         with alk: ds = set(dead)
         ord_ = {"cerebras": 0, "groq": 1, "openrouter": 2, "gemini": 3}
         cs = sorted([(ord_[prov(k)], prov(k), i, k, m) for i, k in enumerate(keys, 1) if ("K", k) not in ds for m in PROVS[prov(k)][1] if (prov(k), m) not in ds], key=lambda x: x[0])
         if not cs:
-            st["aborted_reason"] = "API Keys ሁሉም አልሰሩም!"
+            st["aborted_reason"] = f"API Keys ሁሉም አልሰሩም! ({last_err or 'Logs ላይ ይመልከቱ'})"
             log("❌ " + st["aborted_reason"])
             st["running"] = False
             return None
@@ -498,36 +499,73 @@ def ask_ai(ai, keys, ks, pr, temp=0.0):
                 if p != "gemini":
                     hd = {"Authorization": f"Bearer {k}", "Content-Type": "application/json"}
                     if p == "openrouter": hd.update({"HTTP-Referer": "https://digitalamhara.et", "X-Title": "DL Bot"})
-                    r = ai.post(PROVS[p][0], headers=hd, json={"model": m, "messages": [{"role": "system", "content": sm}, {"role": "user", "content": pr}], "temperature": temp, "max_tokens": 380}, timeout=14)
+                    r = ai.post(PROVS[p][0], headers=hd, json={"model": m, "messages": [{"role": "system", "content": sm}, {"role": "user", "content": pr}], "temperature": temp, "max_tokens": 1024}, timeout=25)
                 else:
-                    r = ai.post(f"https://generativelanguage.googleapis.com/v1beta/models/{m}:generateContent?key={k}", json={"contents": [{"parts": [{"text": pr}]}], "generationConfig": {"temperature": temp, "maxOutputTokens": 380}}, timeout=13)
+                    r = ai.post(f"https://generativelanguage.googleapis.com/v1beta/models/{m}:generateContent?key={k}", json={"contents": [{"parts": [{"text": pr}]}], "generationConfig": {"temperature": temp, "maxOutputTokens": 1024}}, timeout=25)
                 if r.status_code in (401, 403):
-                    with alk: dead.add(("K", k)); log(f"🚫 Key #{i} ({p}) Invalid"); continue
+                    last_err = f"Key #{i} {p} HTTP {r.status_code}"
+                    with alk: dead.add(("K", k))
+                    log(f"🚫 Key #{i} ({p}) HTTP {r.status_code}: {r.text[:120].replace(chr(10), ' ')}")
+                    continue
                 if r.status_code == 404:
-                    with alk: dead.add((p, m)); continue
+                    last_err = f"{p}/{m} 404"
+                    with alk: dead.add((p, m))
+                    log(f"⚠️ {p}/{m} አልተገኘም (404)")
+                    continue
                 if r.status_code == 429:
                     ra = r.headers.get("Retry-After")
-                    with alk: cool[(k, m)] = time.time() + max(10.0, min(50.0, float(ra) if ra and ra.replace(".", "", 1).isdigit() else 22.0)); continue
+                    wait_s = max(10.0, min(50.0, float(ra) if ra and ra.replace(".", "", 1).isdigit() else 22.0))
+                    last_err = f"{p}/{m} 429 Rate Limit"
+                    with alk: cool[(k, m)] = time.time() + wait_s
+                    log(f"⏳ Key #{i} ({p}/{m}) Rate Limit (429)")
+                    continue
                 if r.status_code in (500, 502, 503):
-                    with alk: cool[(k, m)] = time.time() + 45.0; continue
-                dt = r.json()
-                if "error" in dt:
-                    ms = str(dt["error"].get("message", "")).lower()
+                    last_err = f"{p}/{m} HTTP {r.status_code}"
+                    with alk: cool[(k, m)] = time.time() + 45.0
+                    log(f"⚠️ Key #{i} ({p}/{m}) Server {r.status_code}")
+                    continue
+                try:
+                    dt = r.json()
+                except Exception:
+                    last_err = f"{p}/{m} non-JSON {r.status_code}"
+                    with alk: cool[(k, m)] = time.time() + 30.0
+                    log(f"⚠️ Key #{i} ({p}/{m}) HTTP {r.status_code}: {r.text[:100].replace(chr(10), ' ')}")
+                    continue
+                if isinstance(dt, dict) and "error" in dt:
+                    err_obj = dt["error"]
+                    ms = str(err_obj.get("message") or err_obj) if isinstance(err_obj, dict) else str(err_obj)
+                    ml = ms.lower()
+                    last_err = f"Key #{i} {p}/{m}: {ms[:80]}"
+                    log(f"⚠️ Key #{i} ({p}/{m}) HTTP {r.status_code}: {ms[:120]}")
                     with alk:
-                        if any(w in ms for w in ("not found", "decommissioned", "no endpoints")): dead.add((p, m))
-                        elif "api key" in ms: dead.add(("K", k))
-                        else: cool[(k, m)] = time.time() + 20.0
+                        if any(w in ml for w in ("not found", "decommissioned", "no endpoints", "deprecated", "does not exist")):
+                            dead.add((p, m))
+                        elif any(w in ml for w in ("api key", "api_key", "invalid auth", "credentials")):
+                            dead.add(("K", k))
+                        else:
+                            cool[(k, m)] = time.time() + 25.0
+                    continue
+                if r.status_code != 200:
+                    last_err = f"{p}/{m} HTTP {r.status_code}"
+                    with alk: cool[(k, m)] = time.time() + 30.0
+                    log(f"⚠️ Key #{i} ({p}/{m}) HTTP {r.status_code}: {str(dt)[:100]}")
                     continue
                 if p != "gemini":
                     ch = dt.get("choices") or []
-                    tx = (ch[0].get("message", {}).get("content") or "").strip() if ch else ""
+                    tx = ((ch[0].get("message") or {}).get("content") or "").strip() if ch else ""
                 else:
                     co = dt.get("candidates") or []
-                    tx = (co[0]["content"]["parts"][0].get("text") or "").strip() if (co and co[0].get("content", {}).get("parts")) else ""
+                    parts = (co[0].get("content") or {}).get("parts") or [] if co else []
+                    tx = "".join(pt.get("text", "") for pt in parts if isinstance(pt, dict) and not pt.get("thought")).strip()
                 if tx: return tx
-            except Exception:
+                last_err = f"{p}/{m} empty response"
+                with alk: cool[(k, m)] = time.time() + 30.0
+                log(f"⚠️ Key #{i} ({p}/{m}) ባዶ መልስ (empty text) መለሰ")
+            except Exception as e:
+                last_err = f"{p}/{m}: {type(e).__name__}"
                 with alk: cool[(k, m)] = time.time() + 25.0
-    st["aborted_reason"] = "ሁሉም API Keys ገደባቸው ሞልቷል!"
+                log(f"⚠️ Key #{i} ({p}/{m}) ስህተት: {str(e)[:90]}")
+    st["aborted_reason"] = f"ሁሉም API Keys አልሰሩም: {last_err}"
     log("❌ " + st["aborted_reason"])
     st["running"] = False
     return None
@@ -1305,13 +1343,18 @@ def start():
     keys = [k.strip() for k in re.split(r"[\n,\s]+", d.get("api_keys", "")) if k.strip()]
     if not accs or not keys: return jsonify({"ok": False, "message": "Email/Password እና API Key ሙላ!"})
     with alk:
-        for k in keys: dead.discard(("K", k))
+        dead.clear()
+        cool.clear()
+    pcnt = {}
+    for k in keys:
+        pn = prov(k)
+        pcnt[pn] = pcnt.get(pn, 0) + 1
     with slk:
         st["aborted_reason"] = ""
         st["users"] = [{"email": a["email"], "status": "queued", "step": "ወረፋ ላይ...", "notes": "0/0", "quizzes": 0, "certs_count": 0, "error": ""} for a in accs]
         ne = {a["email"] for a in accs}
         st["certs"] = [c for c in st["certs"] if c.get("user") in ne]
-        st["logs"] = [f"🚀 {len(accs)} አካውንት(ቶች) በv9 ተጀምረዋል..."]
+        st["logs"] = [f"🚀 {len(accs)} አካውንት(ቶች) በv9 ተጀምረዋል... Keys: {pcnt}"]
     save_st()
     threading.Thread(target=run_all, args=(accs, d.get("courses", ""), keys, max(1, min(5, int(d.get("concurrency") or 3)))), daemon=True).start()
     return jsonify({"ok": True, "message": "ተጀምሯል"})
